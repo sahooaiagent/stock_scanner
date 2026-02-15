@@ -6,7 +6,7 @@
   {"symbol": "NVDA", "exchange": "NASDAQ", "name": "NVIDIA Corp."},
   {"symbol": "META", "exchange": "NASDAQ", "name": "Meta Platforms"},
   {"symbol": "TSLA", "exchange": "NASDAQ", "name": "Tesla Inc."},
-  {"symbol": "BRK.B", "exchange": "NYSE", "name": "Berkshire Hathaway"},
+  {"symbol": "BRK-B", "exchange": "NYSE", "name": "Berkshire Hathaway"},
   {"symbol": "JPM", "exchange": "NYSE", "name": "JPMorgan Chase"},
   {"symbol": "V", "exchange": "NYSE", "name": "Visa Inc."},
   {"symbol": "UNH", "exchange": "NYSE", "name": "UnitedHealth Group"},

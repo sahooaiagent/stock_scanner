@@ -1,7 +1,7 @@
 """
 Stock Market Scanner - AMA Pro Strategy
 Scans Indian (NSE/BSE) and US (NASDAQ/NYSE) stocks using
-Adaptive EMA crossover signals via TradingView data.
+Adaptive EMA crossover signals via Yahoo Finance data.
 """
 
 import asyncio
@@ -21,7 +21,7 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import aiosmtplib
 import argparse
-from tvDatafeed import TvDatafeed, Interval
+import yfinance as yf
 
 warnings.filterwarnings("ignore")
 
@@ -37,26 +37,32 @@ class ScannerConfig:
     timeframes: List[str] = field(default_factory=lambda: ['1h', '4h', '1d'])
     max_concurrent_symbols: int = 10
     cache_ttl_seconds: int = 60
-    request_delay: float = 0.5  # Delay between TradingView requests
+    request_delay: float = 0.2  # Delay between Yahoo Finance requests
 
     # Email
     gmail_user: str = 'sahooaiagent@gmail.com'
     gmail_password: str = os.environ.get('GMAIL_APP_PASSWORD', '')
     receiver_email: str = 'sahooaiagent@gmail.com'
 
-# TradingView interval mapping
-TV_INTERVALS = {
-    '1m': Interval.in_1_minute,
-    '3m': Interval.in_3_minute,
-    '5m': Interval.in_5_minute,
-    '15m': Interval.in_15_minute,
-    '30m': Interval.in_30_minute,
-    '1h': Interval.in_1_hour,
-    '2h': Interval.in_2_hour,
-    '4h': Interval.in_4_hour,
-    '1d': Interval.in_daily,
-    '1w': Interval.in_weekly,
-    '1M': Interval.in_monthly,
+# Yahoo Finance interval mapping: our_key -> (yf_interval, yf_period)
+# period = how far back to fetch; must be compatible with interval
+YF_INTERVALS = {
+    '1m':  ('1m',  '7d'),
+    '5m':  ('5m',  '60d'),
+    '15m': ('15m', '60d'),
+    '30m': ('30m', '60d'),
+    '1h':  ('1h',  '730d'),
+    '1d':  ('1d',  '2y'),
+    '1w':  ('1wk', '5y'),
+    '1M':  ('1mo', '10y'),
+}
+
+# Exchange suffix mapping for Yahoo Finance ticker symbols
+YF_EXCHANGE_SUFFIX = {
+    'NSE': '.NS',
+    'BSE': '.BO',
+    'NASDAQ': '',
+    'NYSE': '',
 }
 
 # =============================================================================
@@ -337,47 +343,16 @@ class AMAProSignalDetector:
         return 0.0
 
 # =============================================================================
-# TradingView Data Fetcher
+# Yahoo Finance Data Fetcher
 # =============================================================================
 
-class TradingViewDataFetcher:
-    """Fetches OHLCV data from TradingView"""
+class YahooFinanceDataFetcher:
+    """Fetches OHLCV data from Yahoo Finance"""
 
     def __init__(self, config: ScannerConfig, cache: CacheManager):
         self.config = config
         self.cache = cache
-        self.tv = TvDatafeed()
-        self.executor = ThreadPoolExecutor(max_workers=3)
-        self._lock = asyncio.Lock()
-
-    def _reconnect(self):
-        """Create a fresh TradingView connection"""
-        try:
-            self.tv = TvDatafeed()
-        except Exception:
-            pass
-
-    def _fetch_sync(self, symbol: str, exchange: str, interval) -> Optional[pd.DataFrame]:
-        """Synchronous fetch with retry and reconnection"""
-        for attempt in range(3):
-            try:
-                df = self.tv.get_hist(
-                    symbol=symbol,
-                    exchange=exchange,
-                    interval=interval,
-                    n_bars=300
-                )
-                if df is not None and not df.empty:
-                    return df
-                # If empty, try reconnect
-                if attempt < 2:
-                    time.sleep(1)
-                    self._reconnect()
-            except Exception:
-                if attempt < 2:
-                    time.sleep(1)
-                    self._reconnect()
-        return None
+        self.executor = ThreadPoolExecutor(max_workers=5)
 
     def get_symbols(self) -> List[Dict]:
         """Load symbols from JSON file"""
@@ -385,8 +360,29 @@ class TradingViewDataFetcher:
         with open(symbols_path, 'r') as f:
             return json.load(f)
 
-    async def fetch_ohlcv(self, symbol: str, exchange: str, timeframe: str) -> Optional[pd.DataFrame]:
-        """Fetch OHLCV data from TradingView"""
+    def _get_yf_ticker(self, symbol: str, exchange: str, yf_override: str = '') -> str:
+        """Convert symbol+exchange to Yahoo Finance ticker format"""
+        suffix = YF_EXCHANGE_SUFFIX.get(exchange, '')
+        ticker_base = yf_override if yf_override else symbol
+        return f"{ticker_base}{suffix}"
+
+    def _fetch_sync(self, ticker: str, yf_interval: str, yf_period: str) -> Optional[pd.DataFrame]:
+        """Synchronous fetch from Yahoo Finance with retry"""
+        for attempt in range(3):
+            try:
+                t = yf.Ticker(ticker)
+                df = t.history(period=yf_period, interval=yf_interval)
+                if df is not None and not df.empty and len(df) >= 50:
+                    return df
+                if attempt < 2:
+                    time.sleep(0.5)
+            except Exception:
+                if attempt < 2:
+                    time.sleep(1)
+        return None
+
+    async def fetch_ohlcv(self, symbol: str, exchange: str, timeframe: str, yf_symbol: str = '') -> Optional[pd.DataFrame]:
+        """Fetch OHLCV data from Yahoo Finance"""
         cache_key = f"ohlcv:{exchange}:{symbol}:{timeframe}"
 
         cached = await self.cache.get(cache_key)
@@ -394,23 +390,31 @@ class TradingViewDataFetcher:
             return cached
 
         try:
-            interval = TV_INTERVALS.get(timeframe, Interval.in_1_hour)
+            interval_info = YF_INTERVALS.get(timeframe)
+            if not interval_info:
+                return None
+            yf_interval, yf_period = interval_info
+
+            ticker = self._get_yf_ticker(symbol, exchange, yf_symbol)
 
             loop = asyncio.get_event_loop()
             df = await loop.run_in_executor(
                 self.executor,
-                lambda: self._fetch_sync(symbol, exchange, interval)
+                lambda: self._fetch_sync(ticker, yf_interval, yf_period)
             )
 
             if df is None or df.empty:
                 return None
 
-            # Drop the 'symbol' column that tvdatafeed adds
-            if 'symbol' in df.columns:
-                df = df.drop(columns=['symbol'])
+            # Normalize column names to lowercase
+            df.columns = [c.lower() for c in df.columns]
 
-            # Ensure correct column names
-            df.columns = ['open', 'high', 'low', 'close', 'volume']
+            # Keep only OHLCV columns
+            required = ['open', 'high', 'low', 'close', 'volume']
+            for col in required:
+                if col not in df.columns:
+                    return None
+            df = df[required]
 
             await self.cache.set(cache_key, df, ttl=self.config.cache_ttl_seconds)
 
@@ -433,7 +437,7 @@ class StockScanner:
     def __init__(self, config: ScannerConfig):
         self.config = config
         self.cache = CacheManager()
-        self.data_fetcher = TradingViewDataFetcher(config, self.cache)
+        self.data_fetcher = YahooFinanceDataFetcher(config, self.cache)
         self.detector = AMAProSignalDetector()
         self.signals: List[Signal] = []
 
@@ -443,7 +447,8 @@ class StockScanner:
         exchange = symbol_data['exchange']
         name = symbol_data.get('name', symbol)
 
-        df = await self.data_fetcher.fetch_ohlcv(symbol, exchange, timeframe)
+        yf_symbol = symbol_data.get('yf_symbol', '')
+        df = await self.data_fetcher.fetch_ohlcv(symbol, exchange, timeframe, yf_symbol)
         if df is None or df.empty:
             return []
 
