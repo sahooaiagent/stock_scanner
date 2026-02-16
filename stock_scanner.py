@@ -1,7 +1,7 @@
 """
 Stock Market Scanner - AMA Pro Strategy
 Scans Indian (NSE/BSE) and US (NASDAQ/NYSE) stocks using
-Adaptive EMA crossover signals via Yahoo Finance data.
+Adaptive EMA crossover signals via TradingView or Yahoo Finance data.
 """
 
 import asyncio
@@ -13,6 +13,7 @@ import datetime
 import warnings
 import sys
 import os
+import requests
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass, field, asdict
 from collections import defaultdict
@@ -22,6 +23,7 @@ from email.mime.multipart import MIMEMultipart
 import aiosmtplib
 import argparse
 import yfinance as yf
+from tvDatafeed import TvDatafeed, Interval
 
 warnings.filterwarnings("ignore")
 
@@ -37,12 +39,32 @@ class ScannerConfig:
     timeframes: List[str] = field(default_factory=lambda: ['1h', '4h', '1d'])
     max_concurrent_symbols: int = 10
     cache_ttl_seconds: int = 60
-    request_delay: float = 0.2  # Delay between Yahoo Finance requests
+    request_delay: float = 0.2  # Delay between requests
+    data_source: str = 'tradingview'  # 'tradingview' or 'yahoo'
+
+    # TradingView credentials (env vars)
+    tv_username: str = os.environ.get('TV_USERNAME', 'sahooss@gmail.com')
+    tv_password: str = os.environ.get('TV_PASSWORD', 'Gelli918207%')
 
     # Email
     gmail_user: str = 'sahooaiagent@gmail.com'
     gmail_password: str = os.environ.get('GMAIL_APP_PASSWORD', '')
     receiver_email: str = 'sahooaiagent@gmail.com'
+
+# TradingView interval mapping
+TV_INTERVALS = {
+    '1m': Interval.in_1_minute,
+    '3m': Interval.in_3_minute,
+    '5m': Interval.in_5_minute,
+    '15m': Interval.in_15_minute,
+    '30m': Interval.in_30_minute,
+    '1h': Interval.in_1_hour,
+    '2h': Interval.in_2_hour,
+    '4h': Interval.in_4_hour,
+    '1d': Interval.in_daily,
+    '1w': Interval.in_weekly,
+    '1M': Interval.in_monthly,
+}
 
 # Yahoo Finance interval mapping: our_key -> (yf_interval, yf_period)
 # period = how far back to fetch; must be compatible with interval
@@ -428,6 +450,130 @@ class YahooFinanceDataFetcher:
             return None
 
 # =============================================================================
+# TradingView Data Fetcher (with token injection for Pro accounts)
+# =============================================================================
+
+class TradingViewDataFetcher:
+    """Fetches OHLCV data from TradingView using Pro account"""
+
+    def __init__(self, config: ScannerConfig, cache: CacheManager):
+        self.config = config
+        self.cache = cache
+        self.executor = ThreadPoolExecutor(max_workers=3)
+        self.tv = self._create_connection()
+
+    def _login_and_get_token(self) -> Optional[str]:
+        """Login to TradingView with proper headers to bypass CAPTCHA block"""
+        try:
+            data = {
+                'username': self.config.tv_username,
+                'password': self.config.tv_password,
+                'remember': 'on'
+            }
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
+                'Referer': 'https://www.tradingview.com'
+            }
+            r = requests.post(
+                'https://www.tradingview.com/accounts/signin/',
+                data=data, headers=headers
+            )
+            resp = r.json()
+            if resp.get('error') == '':
+                token = resp.get('user', {}).get('auth_token', '')
+                if token:
+                    username = resp.get('user', {}).get('username', '')
+                    print(f"  Logged in to TradingView as {username} (Pro)")
+                    return token
+            else:
+                print(f"  TradingView login error: {resp.get('error', 'unknown')}")
+        except Exception as e:
+            print(f"  TradingView login failed: {e}")
+        return None
+
+    def _create_connection(self) -> TvDatafeed:
+        """Create TvDatafeed with injected auth token"""
+        token = self._login_and_get_token()
+        tv = TvDatafeed()  # Create nologin instance
+        if token:
+            tv.token = token  # Inject real token
+        else:
+            print("  Falling back to TradingView nologin mode")
+        return tv
+
+    def _reconnect(self):
+        """Reconnect WebSocket without re-logging in (preserves token)"""
+        try:
+            saved_token = self.tv.token
+            self.tv = TvDatafeed()  # New nologin instance
+            self.tv.token = saved_token  # Reuse existing token
+        except Exception:
+            pass
+
+    def get_symbols(self) -> List[Dict]:
+        """Load symbols from JSON file"""
+        symbols_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), self.config.symbols_file)
+        with open(symbols_path, 'r') as f:
+            return json.load(f)
+
+    def _fetch_sync(self, symbol: str, exchange: str, interval) -> Optional[pd.DataFrame]:
+        """Synchronous fetch with retry and reconnection"""
+        for attempt in range(3):
+            try:
+                df = self.tv.get_hist(
+                    symbol=symbol,
+                    exchange=exchange,
+                    interval=interval,
+                    n_bars=300
+                )
+                if df is not None and not df.empty:
+                    return df
+                if attempt < 2:
+                    time.sleep(1)
+                    self._reconnect()
+            except Exception:
+                if attempt < 2:
+                    time.sleep(1)
+                    self._reconnect()
+        return None
+
+    async def fetch_ohlcv(self, symbol: str, exchange: str, timeframe: str, yf_symbol: str = '') -> Optional[pd.DataFrame]:
+        """Fetch OHLCV data from TradingView"""
+        cache_key = f"ohlcv:{exchange}:{symbol}:{timeframe}"
+
+        cached = await self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            interval = TV_INTERVALS.get(timeframe, Interval.in_1_hour)
+
+            loop = asyncio.get_event_loop()
+            df = await loop.run_in_executor(
+                self.executor,
+                lambda: self._fetch_sync(symbol, exchange, interval)
+            )
+
+            if df is None or df.empty:
+                return None
+
+            # Drop the 'symbol' column that tvdatafeed adds
+            if 'symbol' in df.columns:
+                df = df.drop(columns=['symbol'])
+
+            # Ensure correct column names
+            df.columns = ['open', 'high', 'low', 'close', 'volume']
+
+            await self.cache.set(cache_key, df, ttl=self.config.cache_ttl_seconds)
+            await asyncio.sleep(self.config.request_delay)
+
+            return df
+
+        except Exception as e:
+            print(f"  Error fetching {exchange}:{symbol}: {e}")
+            return None
+
+# =============================================================================
 # Stock Scanner
 # =============================================================================
 
@@ -437,7 +583,10 @@ class StockScanner:
     def __init__(self, config: ScannerConfig):
         self.config = config
         self.cache = CacheManager()
-        self.data_fetcher = YahooFinanceDataFetcher(config, self.cache)
+        if config.data_source == 'tradingview':
+            self.data_fetcher = TradingViewDataFetcher(config, self.cache)
+        else:
+            self.data_fetcher = YahooFinanceDataFetcher(config, self.cache)
         self.detector = AMAProSignalDetector()
         self.signals: List[Signal] = []
 
@@ -554,6 +703,9 @@ async def main():
     parser.add_argument('--symbols-file', type=str, default='symbols/nse_nifty50.json')
     parser.add_argument('--timeframes', type=str, default='1h,4h,1d')
     parser.add_argument('--concurrent', type=int, default=10)
+    parser.add_argument('--source', type=str, default='tradingview',
+                        choices=['tradingview', 'yahoo'],
+                        help='Data source: tradingview (Pro) or yahoo (free)')
 
     args = parser.parse_args()
 
@@ -562,11 +714,13 @@ async def main():
         symbols_file=args.symbols_file,
         timeframes=[tf.strip() for tf in args.timeframes.split(',')],
         max_concurrent_symbols=args.concurrent,
+        data_source=args.source,
     )
 
     scanner = StockScanner(config)
 
     print("🚀 Stock Market Scanner (AMA Pro Strategy)")
+    print(f"  Data Source: {config.data_source.upper()}")
     print(f"  Exchange: {config.exchange}")
     print(f"  Symbols: {config.symbols_file}")
     print(f"  Timeframes: {', '.join(config.timeframes)}")

@@ -43,9 +43,10 @@ SYMBOL_FILES = {
 class ScanRequest(BaseModel):
     symbols_file: str = "nse_nifty50"
     timeframes: List[str] = ["1h", "4h", "1d"]
+    data_source: str = "tradingview"  # 'tradingview' or 'yahoo'
     schedule_time: Optional[str] = None
 
-async def run_scanner(symbols_file: str, timeframes: List[str]):
+async def run_scanner(symbols_file: str, timeframes: List[str], data_source: str = "tradingview"):
     """Executes the stock scanner script using asyncio."""
     global running_process
 
@@ -59,6 +60,7 @@ async def run_scanner(symbols_file: str, timeframes: List[str]):
         "--exchange", file_info["exchange"],
         "--symbols-file", file_info["path"],
         "--timeframes", tf_str,
+        "--source", data_source,
     ]
 
     with open(LOG_FILE, "a") as log:
@@ -98,14 +100,14 @@ async def trigger_scan(request: ScanRequest, background_tasks: BackgroundTasks):
                 run_scanner,
                 'date',
                 run_date=run_at,
-                args=[request.symbols_file, request.timeframes],
+                args=[request.symbols_file, request.timeframes, request.data_source],
                 id=job_id
             )
             return {"status": "scheduled", "job_id": job_id, "run_at": str(run_at)}
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid date format")
     else:
-        background_tasks.add_task(run_scanner, request.symbols_file, request.timeframes)
+        background_tasks.add_task(run_scanner, request.symbols_file, request.timeframes, request.data_source)
         return {"status": "started"}
 
 @app.get("/results")
